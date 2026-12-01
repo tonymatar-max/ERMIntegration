@@ -1181,6 +1181,86 @@ def lock_month(month: str, snapshot_rows: list):
         )
 
 
+def recalc_locked_month_costs(month: str, timespent: list, preview: bool = True) -> dict:
+    """Re-price ONLY the consultant-cost columns of a locked month's frozen
+    snapshot with the current employee rates, leaving every other frozen figure
+    (revenue, accumulated, estimates, risk, completion...) exactly as locked.
+
+    For each row that was originally priced per consultant (a non-zero stored
+    Cost till Date, not an opening-balance row) the cost becomes
+    sum(hours through the month's end x that consultant's current hourly rate),
+    with the same fallback to the country daily rate/8 that the live report uses.
+    Cost till Date, Profit till Date, Project Amount Profitability % and Expected
+    Profitability % are then re-derived; nothing else is touched. Rows with no
+    hours found are left alone and counted.
+
+    preview=True only reports what would change. Otherwise the original snapshot
+    is kept once in snapshot_before_cost_fix (so this is reversible) and the
+    corrected snapshot is saved; the month stays locked."""
+    meta = get_month_meta(month)
+    if not meta["locked"] or meta["snapshot"] is None:
+        raise ValueError(f"{month} isn't locked, so there is no frozen snapshot to correct.")
+
+    employee_rates = settings_store.get_employee_rates()
+    hours = hours_by_project_and_consultant(timespent or [], month)
+    ksa_hours = hours_by_project_and_consultant(
+        ksa_timesheet_entries(settings_store.distinct_timesheet_users(timespent)), month)
+
+    rows = meta["snapshot"]
+    changed = skipped_no_hours = skipped_other = 0
+    cost_before = cost_after = profit_before = profit_after = 0.0
+    examples = []
+    for r in rows:
+        stored_cost = r.get("costTillDate") or 0.0
+        k = r.get("totalRevenue")
+        if r.get("fromOpeningBalance") or not k or stored_cost == 0:
+            skipped_other += 1
+            continue
+        pid = r.get("projectId")
+        source = ksa_hours if (pid is not None and pid < 0) else hours
+        if not source.get(pid):
+            skipped_no_hours += 1
+            continue
+        rate = r.get("dailyRate") or meta["daily_rate"] or 0.0
+        new_cost = consultant_cost_till_date(pid, source, employee_rates, rate / 8)
+        acc = r.get("accumulated") or 0.0
+        fully = r.get("fullyEarned")
+        if fully is None:
+            fully = (k - acc) < 1
+        override = r.get("completion") if (r.get("completionOverridden") or r.get("excelSource")) else None
+        full = _profitability_fields(r.get("estimated"), r.get("spent"), k, acc, fully, rate,
+                                     completion_override=override, cost_till_date=new_cost)
+        old_profit = r.get("profitTillDate") or 0.0
+        cost_before += stored_cost
+        cost_after += new_cost
+        profit_before += old_profit
+        profit_after += full["profitTillDate"]
+        if len(examples) < 5 and abs(new_cost - stored_cost) > 1:
+            examples.append({"project": r.get("name"), "costBefore": round(stored_cost), "costAfter": round(new_cost),
+                             "profitBefore": round(old_profit), "profitAfter": round(full["profitTillDate"])})
+        r["costTillDate"] = new_cost
+        r["profitTillDate"] = full["profitTillDate"]
+        r["amountProfitability"] = full["amountProfitability"]
+        r["expectedProfitability"] = full["expectedProfitability"]
+        changed += 1
+
+    if not preview and changed:
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE pp_report_months SET snapshot_before_cost_fix = COALESCE(snapshot_before_cost_fix, locked_snapshot_json) WHERE month = ?",
+                (month,),
+            )
+            conn.execute(
+                "UPDATE pp_report_months SET locked_snapshot_json = ?, updated_on = datetime('now') WHERE month = ?",
+                (json.dumps(rows), month),
+            )
+    return {"month": month, "preview": preview, "rowsUpdated": changed,
+            "skippedNoHours": skipped_no_hours, "skippedOther": skipped_other,
+            "costBefore": round(cost_before), "costAfter": round(cost_after),
+            "profitBefore": round(profit_before), "profitAfter": round(profit_after),
+            "examples": examples}
+
+
 def unlock_month(month: str, username: str = ""):
     """`username` (who reopened it) and the current time are recorded so
     the NEXT month's page can warn that its Prev. Accumulated (and other

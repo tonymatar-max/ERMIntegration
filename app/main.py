@@ -2130,6 +2130,34 @@ def api_pp_unlock(month: str, request: Request):
     return {"status": "ok"}
 
 
+class RecalcCostRequest(BaseModel):
+    preview: bool = True
+
+
+@app.post("/api/pp-report/{month}/recalc-cost")
+def api_pp_recalc_cost(month: str, body: RecalcCostRequest, request: Request):
+    """Admin only. Re-prices just the consultant-cost columns of a LOCKED month
+    with the current employee rates (everything else stays frozen) — see
+    pp_report.recalc_locked_month_costs. preview=true reports the effect without
+    saving; preview=false takes a database backup first, then saves."""
+    user = require_login(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"detail": "Not logged in."})
+    if not user["is_admin"]:
+        return JSONResponse(status_code=403, content={"detail": "Only an admin can recalculate a locked month's cost."})
+    timespent, _ = settings_store.load_cache("timespent")
+    try:
+        if not body.preview:
+            _safe_backup("pre-recalc-cost-" + month)
+        result = pp_report.recalc_locked_month_costs(month, timespent, preview=body.preview)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    logger.info("Locked-month cost recalculation (%s) for %s by %r: %d row(s), cost %s -> %s",
+                "preview" if body.preview else "APPLIED", month, user["username"],
+                result["rowsUpdated"], result["costBefore"], result["costAfter"])
+    return result
+
+
 @app.get("/pp-report/{month}/export")
 def pp_report_export(month: str, request: Request):
     user = require_login(request)

@@ -113,6 +113,11 @@ def _migrate(conn):
     column to a table that's already on disk from an earlier version."""
     if not _column_exists(conn, "users", "is_admin"):
         conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+    # Keeps the original frozen snapshot the first time a locked month's cost is
+    # recalculated with current consultant rates (see pp_report.recalc_locked_month_costs),
+    # so that correction is reversible.
+    if _table_exists(conn, "pp_report_months") and not _column_exists(conn, "pp_report_months", "snapshot_before_cost_fix"):
+        conn.execute("ALTER TABLE pp_report_months ADD COLUMN snapshot_before_cost_fix TEXT")
     # Per-user country restriction (admin-assigned) — scopes a regular user to
     # a single country everywhere, e.g. a KSA PM who should see all KSA work.
     if _table_exists(conn, "user_prefs") and not _column_exists(conn, "user_prefs", "country"):

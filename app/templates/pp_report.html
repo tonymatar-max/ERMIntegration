@@ -275,6 +275,9 @@
         <span class="pp-export-progress" id="pp-export-progress" hidden><span class="bar"></span>Generating report&hellip;</span>
         {% if report.locked %}
           <button class="pp-btn warn" id="pp-unlock-btn" {% if unlock_blocked_reason %}disabled title="{{ unlock_blocked_reason }}"{% endif %}>Reopen this month</button>
+          {% if user and user.is_admin %}
+          <button class="pp-btn" id="pp-recalc-cost-btn" type="button" title="Re-price only the consultant cost of this locked month with the current rates; every other frozen figure stays as locked">Recalculate cost (current rates)</button>
+          {% endif %}
         {% else %}
           <button class="pp-btn warn" id="pp-lock-btn" {% if lock_blocked_reason %}disabled title="{{ lock_blocked_reason }}"{% endif %}>Lock this month</button>
         {% endif %}
@@ -1194,6 +1197,38 @@
         if (!resp.ok) throw new Error((await resp.json()).detail || 'reopen failed');
         location.reload();
       } catch (e) { showError(e.message); }
+    });
+  }
+
+  // Admin: re-price only this locked month's consultant cost with current rates —
+  // previews the effect first, then (on confirm) saves; the month stays locked.
+  const recalcBtn = document.getElementById('pp-recalc-cost-btn');
+  if (recalcBtn) {
+    recalcBtn.addEventListener('click', async () => {
+      recalcBtn.disabled = true;
+      try {
+        const call = async (preview) => {
+          const resp = await fetch(`/api/pp-report/${month}/recalc-cost`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({preview})});
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || 'recalculation failed');
+          return data;
+        };
+        const p = await call(true);
+        if (!p.rowsUpdated) { alert(`Nothing to recalculate for ${month} — no consultant-priced rows found.`); return; }
+        const fmt = n => Number(n).toLocaleString();
+        const ex = p.examples.map(e => `  • ${e.project}: cost ${fmt(e.costBefore)} → ${fmt(e.costAfter)}, profit ${fmt(e.profitBefore)} → ${fmt(e.profitAfter)}`).join('\n');
+        const msg = `Recalculate ${month} cost with the current consultant rates?\n\n` +
+          `${p.rowsUpdated} project row(s) will change (${p.skippedNoHours} skipped: no hours found).\n` +
+          `Total cost: ${fmt(p.costBefore)} → ${fmt(p.costAfter)}\n` +
+          `Total profit: ${fmt(p.profitBefore)} → ${fmt(p.profitAfter)}\n\n` +
+          (ex ? `Examples:\n${ex}\n\n` : '') +
+          `Only cost, profit and profitability change; all other frozen figures stay as locked, and the month stays locked. A database backup is taken first.`;
+        if (!confirm(msg)) return;
+        await call(false);
+        location.reload();
+      } catch (e) { showError(e.message); }
+      finally { recalcBtn.disabled = false; }
     });
   }
 
