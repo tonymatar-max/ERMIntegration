@@ -202,8 +202,15 @@ def _profitability_fields(estimated, spent, total_revenue, accumulated, fully_ea
     sales_expected_profit = k * sales_sold_profit
     project_time_profitability = _safe_div(g - h, g)
     cost_till_date = (rate / 8 * h) if cost_till_date is None else cost_till_date
-    profit_till_date = k - cost_till_date
-    amount_profitability = _safe_div(profit_till_date, k)
+    # Profit till Date = what has actually been EARNED so far (Accumulated)
+    # minus the cost of the time logged so far — NOT Total Revenue minus cost,
+    # which compared the whole project's revenue against only part of its cost
+    # and could exceed the earning to date. Profitability % is then profit as a
+    # share of that earning (which, with the formula completion, equals
+    # Expected Profitability).
+    earned = accumulated or 0.0
+    profit_till_date = earned - cost_till_date
+    amount_profitability = _safe_div(profit_till_date, earned)
     computed_completion = 1.0 if fully_earned else _safe_div(accumulated, k)
     completion = computed_completion if completion_override is None else completion_override
     expected_profitability = _safe_div(k - _safe_div(cost_till_date, completion), k) if completion else 0.0
@@ -1246,6 +1253,15 @@ def build_report(month: str, projects: list, timespent: list = None):
     if meta["locked"] and meta["snapshot"] is not None:
         rows = meta["snapshot"]
         for r in rows:
+            # Snapshots frozen before the profit fix hold Profit till Date as
+            # Total Revenue - cost. Both inputs of the corrected figure
+            # (Accumulated, Cost till Date) are in the snapshot, so re-derive
+            # the two dependent columns on read; the stored snapshot itself is
+            # left untouched. Skipped for very old snapshots with no stored cost.
+            if "costTillDate" in r:
+                earned = r.get("accumulated") or 0.0
+                r["profitTillDate"] = earned - (r.get("costTillDate") or 0.0)
+                r["amountProfitability"] = _safe_div(r["profitTillDate"], earned)
             r.setdefault("previousAmountToBeTaken", None)  # backward-compat with snapshots locked before this field existed
             r.setdefault("fromOpeningBalance", False)  # backward-compat with snapshots locked before this field existed
             r.setdefault("previousEstimated", None)  # backward-compat with snapshots locked before this field existed
@@ -1734,7 +1750,10 @@ def performance_rows_for(rows: list) -> list:
         completion = r.get("completion") or 0.0
         sales_expected_profit = r.get("salesExpectedProfit") or 0.0
 
-        margin_pct_to_date = _safe_div(margin_to_date * completion, rev_to_date)
+        # margin_to_date (Profit till Date) is already earned-basis (Accumulated
+        # minus cost), so the margin % is simply that over the revenue earned —
+        # no extra completion scaling.
+        margin_pct_to_date = _safe_div(margin_to_date, rev_to_date)
         rev_ytd = rev_to_date
         margin_ytd = margin_to_date
         margin_pct_ytd = _safe_div(margin_ytd, rev_ytd)

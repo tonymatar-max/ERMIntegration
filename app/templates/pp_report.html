@@ -856,8 +856,9 @@
     const salesExpectedProfit = k * salesSoldProfit;
     const projectTimeProfitability = safeDiv(g - h, g);
     const costTillDate = dailyRate / 8 * h;
-    const profitTillDate = k - costTillDate;
-    const amountProfitability = safeDiv(profitTillDate, k);
+    // Profit till Date = earned so far (accumulated) minus cost till date.
+    const profitTillDate = accumulated - costTillDate;
+    const amountProfitability = safeDiv(profitTillDate, accumulated);
     const computedCompletion = fullyEarned ? 1.0 : safeDiv(accumulated, k);
     const completion = (completionOverride === null || completionOverride === undefined) ? computedCompletion : completionOverride;
     const expectedProfitability = completion ? safeDiv(k - safeDiv(costTillDate, completion), k) : 0;
