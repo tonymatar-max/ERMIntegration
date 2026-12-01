@@ -832,7 +832,7 @@
     return Number.isNaN(n) ? null : n;
   }
 
-  function computeRowClient(g, h, j, k, m, dailyRate, completionOverride) {
+  function computeRowClient(g, h, j, k, m, dailyRate, completionOverride, serverCost) {
     g = g || 0; h = h || 0; j = j || 0; m = m || 0;
     if (k === null) {
       return {
@@ -858,7 +858,10 @@
     const salesSoldProfit = k ? (1 - safeDiv(dailyRate * g / 8, k)) : 0;
     const salesExpectedProfit = k * salesSoldProfit;
     const projectTimeProfitability = safeDiv(g - h, g);
-    const costTillDate = dailyRate / 8 * h;
+    // Cost till Date comes from the server (last month's cost + this month's time
+    // at each consultant's rate); editing revenue/risk never changes it. The flat
+    // country-rate figure is only a fallback if the server value is missing.
+    const costTillDate = (serverCost !== null && serverCost !== undefined && !Number.isNaN(serverCost)) ? serverCost : dailyRate / 8 * h;
     // Profit till Date = earned so far (accumulated) minus cost till date.
     const profitTillDate = accumulated - costTillDate;
     const amountProfitability = safeDiv(profitTillDate, accumulated);
@@ -890,7 +893,8 @@
     const completionText = (isManual && completionInput) ? completionInput.value.trim() : '';
     const completionOverride = completionText === '' ? null : (parseFloat(completionText) || 0) / 100;
 
-    const r = computeRowClient(g, h, j, k, m, dailyRate, completionOverride);
+    const serverCostRaw = parseFloat(tr.dataset.costtilldate);
+    const r = computeRowClient(g, h, j, k, m, dailyRate, completionOverride, Number.isNaN(serverCostRaw) ? null : serverCostRaw);
 
     tr.dataset.risk = j;
     tr.dataset.totalrevenue = r.totalRevenue;

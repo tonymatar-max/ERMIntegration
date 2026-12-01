@@ -1,1 +1,1 @@
-ERM build 2026-12-01b recalc locked-month cost; profit-till-date = earning - cost; country-filter; forgot-password; backups
+ERM build 2026-12-01c cost = previous month cost + this month time; recalc locked cost; profit = earning - cost; country-filter; forgot-password; backups

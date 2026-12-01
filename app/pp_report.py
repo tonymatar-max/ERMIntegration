@@ -109,14 +109,19 @@ def spent_through_month(timespent: list, month: str) -> dict:
     return totals
 
 
-def hours_by_project_and_consultant(timespent: list, month: str) -> dict:
+def hours_by_project_and_consultant(timespent: list, month: str, only_month: bool = False) -> dict:
     """project_id -> {user_id: hours logged on or before the last day of
     `month`} — same cutoff/dedup rules as spent_through_month() above, just
     grouped by consultant too. Used to cost a project's Cost till Date from
     each consultant's own hourly rate (see Employees admin screen) rather
     than one flat country Daily Rate — see build_report's non-opening-
-    balance branch."""
+    balance branch.
+
+    only_month=True counts just the hours logged INSIDE `month` (first to last
+    day), used to price this month's own time on top of last month's frozen
+    cost — see chained_cost_till_date."""
     cutoff = month_end_str(month)
+    start = (month + "-01") if only_month else None
     by_project = {}
     seen_entry_ids = set()
     for entry in timespent or []:
@@ -127,7 +132,7 @@ def hours_by_project_and_consultant(timespent: list, month: str) -> dict:
             seen_entry_ids.add(entry_id)
 
         spent_on = (entry.get("spent_on") or "").strip()
-        if not spent_on or spent_on > cutoff:
+        if not spent_on or spent_on > cutoff or (start and spent_on < start):
             continue
         project_id = entry.get("project_id")
         user_id = entry.get("user_id")
@@ -152,6 +157,23 @@ def consultant_cost_till_date(project_id, hours_by_project_user: dict, employee_
             rate = fallback_hourly_rate
         total += hours * rate
     return total
+
+
+def chained_cost_till_date(project_id, prev_cost_map: dict, month_hours: dict, cumulative_hours: dict,
+                           employee_rates: dict, fallback_hourly_rate: float) -> float:
+    """Cost till Date for an OPEN month = last month's frozen Cost till Date for
+    this project + the cost of the time logged THIS month at the current
+    employee rates. So a rate change only prices new time; past months' cost is
+    never silently re-priced.
+
+    Falls back to pricing every hour logged through the month's end (the old
+    behaviour) when last month isn't locked or has no row for this project —
+    so nothing is dropped. `prev_cost_map` is project_id -> the previous
+    month's locked costTillDate (see _get_previous_snapshot_field_map)."""
+    prev = (prev_cost_map or {}).get(project_id)
+    if prev is None:
+        return consultant_cost_till_date(project_id, cumulative_hours, employee_rates, fallback_hourly_rate)
+    return prev + consultant_cost_till_date(project_id, month_hours, employee_rates, fallback_hourly_rate)
 
 
 def parse_revenue_input(text: str):
@@ -967,7 +989,8 @@ def _ksa_timesheet_names() -> dict:
     return names
 
 
-def ksa_report_rows(month: str, rate: float, ksa_hours: dict = None, employee_rates: dict = None) -> list:
+def ksa_report_rows(month: str, rate: float, ksa_hours: dict = None, employee_rates: dict = None,
+                    ksa_month_hours: dict = None, prev_cost_map: dict = None) -> list:
     """The stored KSA rows for `month`, shaped like build_report()'s own
     rows so the PP Report table, totals, Country summary and exports pick
     them up unchanged. Ids are negative (-excel id) so they can never
@@ -1015,7 +1038,12 @@ def ksa_report_rows(month: str, rate: float, ksa_hours: dict = None, employee_ra
             "costTillDate": 0.0, "profitTillDate": 0.0, "amountProfitability": 0.0, "expectedProfitability": 0.0,
         }
         if ksa_hours:
-            cost = consultant_cost_till_date(-r["excel_project_id"], ksa_hours, employee_rates or {}, rate / 8)
+            if prev_cost_map is not None and ksa_month_hours is not None:
+                # open month: last month's frozen cost + this month's own time
+                cost = chained_cost_till_date(-r["excel_project_id"], prev_cost_map, ksa_month_hours, ksa_hours,
+                                              employee_rates or {}, rate / 8)
+            else:
+                cost = consultant_cost_till_date(-r["excel_project_id"], ksa_hours, employee_rates or {}, rate / 8)
             full = _profitability_fields(r["est_hours"], r["spent_hours"], k, acc, fully_earned, rate,
                                          completion_override=computed_completion, cost_till_date=cost)
             profitability = {key: full[key] for key in profitability}
@@ -1383,6 +1411,10 @@ def build_report(month: str, projects: list, timespent: list = None):
     previous_notes_map = _get_previous_snapshot_field_map(month, "notes")
     spent_map = spent_through_month(timespent or [], month)
     hours_by_project_user = hours_by_project_and_consultant(timespent or [], month)
+    # Cost till Date = last month's frozen cost + THIS month's own time at the
+    # current rates (see chained_cost_till_date); empty when last month isn't locked.
+    month_hours_by_project_user = hours_by_project_and_consultant(timespent or [], month, only_month=True)
+    prev_cost_map = {pid: v for pid, v in _get_previous_snapshot_field_map(month, "costTillDate").items() if v is not None}
     employee_rates = settings_store.get_employee_rates()
     daily_rate = meta["daily_rate"]
     opening_balance = load_opening_balance() if month == OPENING_BALANCE_MONTH else {}
@@ -1508,7 +1540,8 @@ def build_report(month: str, projects: list, timespent: list = None):
             # (Remaining, Accumulated, etc.) sees a project that's always
             # exactly "on budget" for whatever's been logged so far.
             estimated = spent if p.get("isTM") else p.get("est")
-            project_cost_till_date = consultant_cost_till_date(p["id"], hours_by_project_user, employee_rates, rate / 8)
+            project_cost_till_date = chained_cost_till_date(
+                p["id"], prev_cost_map, month_hours_by_project_user, hours_by_project_user, employee_rates, rate / 8)
             computed = compute_row(
                 estimated, spent, risk, total_revenue, previous_map.get(p["id"], 0.0), rate,
                 completion_override=completion_override, cost_till_date=project_cost_till_date,
@@ -1571,8 +1604,11 @@ def build_report(month: str, projects: list, timespent: list = None):
     # KSA isn't in Redmine — its rows come from the workbook upload (see
     # parse_ksa_workbook). Only live months read them here; a locked month
     # returns its frozen snapshot above, which already contains them.
-    ksa_hours = hours_by_project_and_consultant(ksa_timesheet_entries(settings_store.distinct_timesheet_users(timespent)), month)
-    rows.extend(ksa_report_rows(month, country_rates.get(KSA_COUNTRY, daily_rate), ksa_hours, employee_rates))
+    ksa_entries = ksa_timesheet_entries(settings_store.distinct_timesheet_users(timespent))
+    ksa_hours = hours_by_project_and_consultant(ksa_entries, month)
+    ksa_month_hours = hours_by_project_and_consultant(ksa_entries, month, only_month=True)
+    rows.extend(ksa_report_rows(month, country_rates.get(KSA_COUNTRY, daily_rate), ksa_hours, employee_rates,
+                                ksa_month_hours=ksa_month_hours, prev_cost_map=prev_cost_map))
 
     return {"locked": False, "daily_rate": daily_rate, "rows": rows}
 
